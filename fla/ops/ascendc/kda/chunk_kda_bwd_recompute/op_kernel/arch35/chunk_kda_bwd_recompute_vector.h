@@ -88,6 +88,25 @@ public:
     }
 
 private:
+    template <typename T>
+    __aicore__ inline void LoadModelRows(
+        LocalTensor<T> dst, const GlobalTensor<T> &src, uint64_t headOffset,
+        uint32_t elems, uint64_t heads, uint64_t width, bool tokenMajor)
+    {
+        if (!tokenMajor) {
+            DataCopy(dst, src[headOffset], elems);
+            return;
+        }
+        const uint64_t flat = headOffset / width;
+        const uint64_t batch = flat / (heads * T_);
+        const uint64_t head = (flat / T_) % heads;
+        const uint64_t offset = ((batch * T_ + flat % T_) * heads + head) * width;
+        DataCopyPad(dst, src[offset], DataCopyExtParams{
+            static_cast<uint16_t>(elems / width), static_cast<uint32_t>(width * sizeof(T)),
+            static_cast<uint32_t>((heads - 1) * width * sizeof(T)), 0, 0},
+            DataCopyPadExtParams<T>{false, 0, 0, static_cast<T>(0)});
+    }
+
     __aicore__ inline void CopyALogOnce(TEventID mte2Event)
     {
         if (!hasALog_) {
@@ -104,6 +123,9 @@ private:
         DataCopy(aLogAll, aLogTensor_, nAlign);
         SetFlag<HardEvent::MTE2_V>(mte2Event);
         WaitFlag<HardEvent::MTE2_V>(mte2Event);
+        // Fallback reads A_log with Scalar GetValue; MTE2_V does not publish to PIPE_S.
+        SetFlag<HardEvent::MTE2_S>(mte2ToSEvent_);
+        WaitFlag<HardEvent::MTE2_S>(mte2ToSEvent_);
     }
 
     __aicore__ inline void FastCopyHeadIn(
@@ -132,13 +154,13 @@ private:
             DataCopy(dtBias, dtBiasTensor_[h * K_], K_);
         }
         if constexpr (std::is_same<GateType, float>::value) {
-            DataCopy(gFp32, gTensor_[gBase], rowElems);
+            LoadModelRows(gFp32, gTensor_, gBase, rowElems, Hv_, K_, (tiling_->reserved & 1U) != 0U);
         } else {
-            DataCopy(outLocal, gTensor_[gBase], rowElems);
+            LoadModelRows(outLocal, gTensor_, gBase, rowElems, Hv_, K_, (tiling_->reserved & 1U) != 0U);
         }
-        DataCopy(qLocal, qTensor_[qkBase], rowElems);
-        DataCopy(kLocal, kTensor_[qkBase], rowElems);
-        DataCopy(vLocal, vTensor_[vBase], vElems);
+        LoadModelRows(qLocal, qTensor_, qkBase, rowElems, Hk_, K_, (tiling_->reserved & 2U) != 0U);
+        LoadModelRows(kLocal, kTensor_, qkBase, rowElems, Hk_, K_, (tiling_->reserved & 2U) != 0U);
+        LoadModelRows(vLocal, vTensor_, vBase, vElems, Hv_, V_, (tiling_->reserved & 4U) != 0U);
         if constexpr (std::is_same<BetaType, float>::value) {
             DataCopyPad(betaFp32, betaTensor_[betaBase],
                         {1, static_cast<uint32_t>(curChunkSize * sizeof(float)), 0, 0, 0},
@@ -293,14 +315,15 @@ private:
         }
         pipe_->InitBuffer(aLogAllBuf_, 256 * sizeof(float));
         vToMte3Event_ = pipe_->AllocEventID<HardEvent::V_MTE3>();
+        mte2ToSEvent_ = pipe_->AllocEventID<HardEvent::MTE2_S>();
         SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
         WaitFlag<HardEvent::V_MTE3>(vToMte3Event_);
 
         CopyALogOnce(mte2ToVEvent_[0]);
 
         const uint32_t coreIdx = GetBlockIdx() / GetSubBlockNum();
-        const uint32_t coreNumAic = tiling_->vecRow > 0 ? static_cast<uint32_t>(tiling_->vecRow)
-                                                        : GetBlockNum();
+        const uint32_t coreNumAic = tiling_->usedAic > 0 ? static_cast<uint32_t>(tiling_->usedAic)
+                                                         : GetBlockNum();
         const uint32_t subIdx = GetSubBlockIdx();
         const uint64_t hv = (Hv_ == 0) ? 1 : Hv_;
         const uint64_t totalTasks = chunkNum_ * hv;
@@ -376,6 +399,7 @@ private:
         pipe_->ReleaseEventID<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
         pipe_->ReleaseEventID<HardEvent::MTE2_V>(mte2ToVEvent_[1]);
         pipe_->ReleaseEventID<HardEvent::V_MTE3>(vToMte3Event_);
+        pipe_->ReleaseEventID<HardEvent::MTE2_S>(mte2ToSEvent_);
         pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[0]);
         pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[1]);
     }
@@ -406,6 +430,7 @@ private:
         mte3ToVEvent_ = pipe_->AllocEventID<HardEvent::MTE3_V>();
         mte3ToMte2Event_[0] = pipe_->AllocEventID<HardEvent::MTE3_MTE2>();
         vToSEvent_ = pipe_->AllocEventID<HardEvent::V_S>();
+        mte2ToSEvent_ = pipe_->AllocEventID<HardEvent::MTE2_S>();
         SetFlag<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
         WaitFlag<HardEvent::MTE2_V>(mte2ToVEvent_[0]);
         SetFlag<HardEvent::V_MTE3>(vToMte3Event_);
@@ -419,8 +444,8 @@ private:
         CopyALogOnce(mte2ToVEvent_[0]);
 
         const uint32_t coreIdx = GetBlockIdx() / GetSubBlockNum();
-        const uint32_t coreNumAic = tiling_->vecRow > 0 ? static_cast<uint32_t>(tiling_->vecRow)
-                                                        : GetBlockNum();
+        const uint32_t coreNumAic = tiling_->usedAic > 0 ? static_cast<uint32_t>(tiling_->usedAic)
+                                                         : GetBlockNum();
         const uint32_t subIdx = GetSubBlockIdx();
         const uint64_t hv = (Hv_ == 0) ? 1 : Hv_;
         const uint64_t totalTasks = chunkNum_ * hv;
@@ -470,6 +495,7 @@ private:
         pipe_->ReleaseEventID<HardEvent::MTE3_V>(mte3ToVEvent_);
         pipe_->ReleaseEventID<HardEvent::MTE3_MTE2>(mte3ToMte2Event_[0]);
         pipe_->ReleaseEventID<HardEvent::V_S>(vToSEvent_);
+        pipe_->ReleaseEventID<HardEvent::MTE2_S>(mte2ToSEvent_);
     }
 
     __aicore__ inline void ProcessHead(
@@ -516,13 +542,13 @@ private:
             DataCopy(dtBias, dtBiasTensor_[h * K_], K_);
         }
         if constexpr (std::is_same<GateType, float>::value) {
-            DataCopy(gFp32, gTensor_[gBase], rowElems);
+            LoadModelRows(gFp32, gTensor_, gBase, rowElems, Hv_, K_, (tiling_->reserved & 1U) != 0U);
         } else {
-            DataCopy(outLocal, gTensor_[gBase], rowElems);
+            LoadModelRows(outLocal, gTensor_, gBase, rowElems, Hv_, K_, (tiling_->reserved & 1U) != 0U);
         }
-        DataCopy(qLocal, qTensor_[qkBase], rowElems);
-        DataCopy(kLocal, kTensor_[qkBase], rowElems);
-        DataCopy(vLocal, vTensor_[vBase], vElems);
+        LoadModelRows(qLocal, qTensor_, qkBase, rowElems, Hk_, K_, (tiling_->reserved & 2U) != 0U);
+        LoadModelRows(kLocal, kTensor_, qkBase, rowElems, Hk_, K_, (tiling_->reserved & 2U) != 0U);
+        LoadModelRows(vLocal, vTensor_, vBase, vElems, Hv_, V_, (tiling_->reserved & 4U) != 0U);
         if constexpr (std::is_same<BetaType, float>::value) {
             DataCopyPad(betaFp32, betaTensor_[betaBase],
                         {1, static_cast<uint32_t>(curChunkSize * sizeof(float)), 0, 0, 0},
@@ -618,6 +644,9 @@ private:
         }
         if (useGate_) {
             ApplySafeGate(gFp32, curChunkSize);
+        } else if (useExp2_) {
+            Muls(gFp32, gFp32, KDA_BWD_RECOMPUTE_RCP_LN2, curChunkSize * static_cast<uint32_t>(K_));
+            PipeBarrier<PIPE_V>();
         }
         CumsumRows(gFp32, accFp32, curChunkSize);
         PipeBarrier<PIPE_V>();
@@ -849,6 +878,7 @@ private:
     TEventID mte3ToVEvent_;
     TEventID mte3ToMte2Event_[2];
     TEventID vToSEvent_;
+    TEventID mte2ToSEvent_;
 
     uint64_t B_ = 0;
     uint64_t Hk_ = 0;

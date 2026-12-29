@@ -4,6 +4,9 @@
  */
 #include "chunk_gated_delta_rule_fwd_arch35_struct.h"
 #include "ho_pipeline_context.h"
+#include "chunk_gated_delta_rule_fwd_chunk_64_pipeline.h"
+#include "chunk_gated_delta_rule_fwd_chunk32/chunk_gated_delta_rule_fwd_32.h"
+#include "chunk_gated_delta_rule_fwd_arch35_tiling_key.h"
 #include <type_traits>
 
 #include "../gated_delta_rule_state_update_output/chunk_gated_delta_rule_state_update_output.cpp"
@@ -26,7 +29,7 @@ constexpr uint64_t PHASE6_SOLVE_AIV_DONE_FLAG = 4;
 constexpr uint64_t PHASE6_SOLVE_DONE_FLAG = 5;
 constexpr uint64_t PHASE6_SOLVE_AIC_ALL_DONE_FLAG = 6;
 constexpr int64_t PHASE6_CUMSUM_FAST_BUFFER_LIMIT = 160 * 1024;
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
 constexpr AscendC::SyncAllConfig PHASE6_HO_SYNC_CONFIG = {PIPE_MTE3, PIPE_MTE2};
 #endif
 
@@ -444,7 +447,7 @@ __aicore__ inline void RunPhase6(
                                       hoPipelineContext);
 
     if (!hoPipelineContext.enabled) {
-#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
         // H publishes h/vNew through MTE3 and O first consumes them through MTE2.
         // Limit the global hand-off to those pipelines instead of draining PIPE_ALL.
         AscendC::SyncAll<false, PHASE6_HO_SYNC_CONFIG>();
@@ -472,33 +475,61 @@ __aicore__ inline void RunPhase6(
 } // namespace
 } // namespace GDN
 
-extern "C" __global__ __aicore__ void chunk_gated_delta_rule_fwd(
+template <int D_T_Q, int ROUTE>
+__global__ __aicore__ void chunk_gated_delta_rule_fwd(
     GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR beta, GM_ADDR a_storage, GM_ADDR raw_g,
     GM_ADDR gk, GM_ADDR initial_state, GM_ADDR cu_seqlens, GM_ADDR chunk_indices,
     GM_ADDR o, GM_ADDR final_state, GM_ADDR g_cumsum_bth, GM_ADDR A,
+    GM_ADDR q_hat, GM_ADDR k_hat, GM_ADDR q_rstd, GM_ADDR k_rstd, GM_ADDR h, GM_ADDR beta_eff,
     GM_ADDR workspace, GM_ADDR tiling)
 {
-    (void)a_storage;
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     REGISTER_TILING_DEFAULT(GDN::Arch35ChunkGatedDeltaRuleFwdTrailer);
-    if (TILING_KEY_IS(1)) {
-        KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIC_1_2);
+    if constexpr (ROUTE == 64) {
+        // One producer and one consumer group per chain, paired on adjacent
+        // cores (2g, 2g+1) for L2 locality.
+        GET_TILING_DATA_WITH_STRUCT(ChunkGatedDeltaRuleFwdChunk64::FusedTilingData, fusedTiling, tiling);
+        if ASCEND_IS_AIC {
+            ChunkGatedDeltaRuleFwdChunk64::RunChunk64PipelineAic(
+                q, k, v, raw_g, beta, nullptr, nullptr, cu_seqlens, g_cumsum_bth, A,
+                q_hat, k_hat, q_rstd, k_rstd, beta_eff, h, o, initial_state, final_state,
+                workspace, fusedTiling);
+        } else {
+            ChunkGatedDeltaRuleFwdChunk64::RunChunk64PipelineAiv(
+                q, k, v, raw_g, beta, nullptr, nullptr, cu_seqlens, g_cumsum_bth, A,
+                q_hat, k_hat, q_rstd, k_rstd, beta_eff, h, o, initial_state, final_state,
+                workspace, fusedTiling);
+        }
+    } else if constexpr (ROUTE == 32) {
+        GET_TILING_DATA_WITH_STRUCT(
+            ChunkGatedDeltaRuleFwd32TilingData, chunk32Tiling, tiling);
+        const bool fastInfer = chunk32Tiling.stateVFirst == 0 && chunk32Tiling.allowNegEigval == 0 &&
+                               (chunk32Tiling.seqNum & 0xf0000000u) == 0;
+        if (fastInfer) {
+            GdnFwd32::Kernel<true> op;
+            op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
+                    o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
+                    chunk32Tiling);
+            op.Process();
+        } else {
+            GdnFwd32::Kernel<false> op;
+            op.Init(q, k, v, raw_g, a_storage, initial_state, cu_seqlens,
+                    o, final_state, g_cumsum_bth, A, q_hat, k_hat, q_rstd, k_rstd, h, beta_eff,
+                    chunk32Tiling);
+            op.Process();
+        }
+    } else if constexpr (ROUTE == 1) {
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
             o, final_state, g_cumsum_bth, A, workspace, tiling);
-    } else if (TILING_KEY_IS(2)) {
-        KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
+    } else if constexpr (ROUTE == 2) {
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes256>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
             o, final_state, g_cumsum_bth, A, workspace, tiling);
-#if defined(ORIG_DTYPE_Q) && (ORIG_DTYPE_Q == DT_BF16) && \
-    defined(ORIG_DTYPE_INITIAL_STATE) && \
-    ((ORIG_DTYPE_INITIAL_STATE == DT_FLOAT) || (ORIG_DTYPE_INITIAL_STATE == DT_BF16))
-    } else if (TILING_KEY_IS(301)) {
-        KERNEL_TASK_TYPE(301, KERNEL_TYPE_MIX_AIC_1_2);
+    } else if constexpr (ROUTE == 301) {
         GDN::RunPhase6<DTYPE_Q, Catlass::Gemm::Kernel::GDNFwdHTileShapes128,
                       GDN::Arch35GdnSyncVariant::B30, DTYPE_INITIAL_STATE>(
             q, k, v, beta, raw_g, gk, initial_state, cu_seqlens, chunk_indices,
             o, final_state, g_cumsum_bth, A, workspace, tiling);
-#endif
     }
 }

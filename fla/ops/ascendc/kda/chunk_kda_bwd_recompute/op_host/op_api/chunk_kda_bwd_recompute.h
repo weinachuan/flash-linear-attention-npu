@@ -5,6 +5,8 @@
 #include "opdev/op_executor.h"
 
 namespace l0op {
+// inputLayout accepts BNSD/NTD. Callers supply rank-4 views, including packed B=1.
+// Nonempty modelLayout selects mixed q/k/v/g reads; outputs remain head-major.
 const std::array<const aclTensor *, 5> ChunkKdaBwdRecompute(
     const aclTensor *q,
     const aclTensor *k,
@@ -20,12 +22,13 @@ const std::array<const aclTensor *, 5> ChunkKdaBwdRecompute(
     bool useGateInKernel,
     bool useExp2,
     double lowerBound,
+    const char *inputLayout,
     const aclTensor *wOut,
     const aclTensor *uOut,
     const aclTensor *qgOut,
     const aclTensor *kgOut,
     const aclTensor *gkOut,
-    aclOpExecutor *executor);
+    aclOpExecutor *executor, const char *modelLayout = "", bool qkHeadMajor = false);
 } // namespace l0op
 
 #endif

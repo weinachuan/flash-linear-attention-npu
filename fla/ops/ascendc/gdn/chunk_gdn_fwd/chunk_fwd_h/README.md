@@ -31,6 +31,17 @@ h, v_new, final_state = chunk_fwd_h(
 - g-only：`k` 是 raw key，shape 为 `[B, HK, T, 128]`，要求 `HV % HK == 0`。
 - gk-only：`k` 是 Prepare 阶段已经生成的 `kg`，shape 为 `[B, HV, T, 128]`；本算子不会再次把 `gk` 乘到 `k` 上。
 
+## 支持范围
+
+- A2/A3/A5。
+- A6（CANN soc 短名 `ascend960dt`，soc_version `Ascend960DT_968B7`，`dav-920r1`，编译宏 `__NPU_ARCH__ == 9201`）：
+  使用独立的 arch92 kernel 实现，选用 `Catlass::Arch::Ascend960DT` 和 `CATLASS_ARCH == 9201`，并按
+  A6 的 1 AIC : 1 AIV 拓扑，每个 work unit 最多两个 head；Catlass 固定使用
+  `https://gitcode.com/cann/catlass` 的官方固定提交
+  `3a6b66970ea1469fb566eb5f50afa9a469606e92`，与其他 SoC 一致。
+  当前按两 head 详设适配：独立 PD/right、321.125 KiB UB、两套 160 KiB L1 bank、GM right 与 alpha 按 chunk 奇偶轮转。
+  当前完成编译路径接入，精度与性能待 A6 环境补充。
+
 ## 计算语义
 
 记 `E(x)=exp(x)`；`use_exp2=true` 时改为 `E(x)=exp2(x)`。对 value head `h` 的每个 chunk `c`：
@@ -38,7 +49,7 @@ h, v_new, final_state = chunk_fwd_h(
 ```text
 H_c = cast_BF16(R_c)
 Pacc_c = W_c @ H_c
-P_c = cast_PType(Pacc_c)  # StateT=BF16 时 PType=BF16，否则为 FP32
+P_c = cast_PType(Pacc_c)  # A2 CP 和 scalar-g preload 使用 FP32，其余路径随 StateT
 V_new_fp32_c = fp32(U_c) - fp32(P_c)
 V_new_c = cast_BF16(V_new_fp32_c)
 
@@ -52,6 +63,8 @@ gk-only:
     R_{c+1}[k,v] = E(gk_last[k]) * R_c[k,v] + D_c[k,v]
 ```
 
+A2 CP 的递推状态和段入口保持 FP32，仅在输出末态时转换为 StateT。H 快照仍为 BF16。
+
 Stage0 和 Stage2 均使用 BF16 矩阵乘输入、FP32 累加。Stage0 在写出时按 `PType` 转换，
 `D_c` 保持 FP32 进入 Stage3。`StateT` 按以下优先级确定：
 
@@ -59,7 +72,8 @@ Stage0 和 Stage2 均使用 BF16 矩阵乘输入、FP32 累加。Stage0 在写�
 2. 否则输出 `final_state` 时，取 `final_state.dtype`。
 3. 否则使用 FP32 rolling state。
 
-最终 chunk 若不输出 `final_state`，只执行 Stage0/Stage1，跳过 Stage2/Stage3，也不生成 Stage2 的 L1 右操作数。
+未请求 `final_state` 时，普通路径的最后一个 chunk 只执行 Stage0/Stage1。
+A2 CP 仍执行各段最后一个 chunk 的 Stage2/Stage3，省略公开末态写回。
 
 ## 输入输出
 
@@ -77,15 +91,19 @@ Stage0 和 Stage2 均使用 BF16 矩阵乘输入、FP32 累加。Stage0 在写�
 
 `state_v_first=false` 时 state 末两维为 `[K,V]`，为 `true` 时为 `[V,K]`。两种布局均由 kernel 原生处理，不依赖外部转置。
 
-当前仅支持 `K=V=128`、`chunk_size=64`、`save_new_value=true`，支持 A2、A3 和 A5。
-
 所有 aclnn tensor descriptor 必须使用非私有 ND storage/view format；输入可以是 ND view，
 host 会在需要时连续化，`h/v_new/final_state` 输出必须是连续 ND。Python 入口只接受标准物理
 布局并创建连续 ND 输出，不支持将私有 NPU format 伪装成 ND。
 
+## 支持范围
+
+- A2、A3、A5。
+- `K=V=128`、`chunk_size=64`、`save_new_value=true`。
+- `g` 与 `gk` 必须且只能提供一个：g-only 要求 `HV % HK == 0`。
+
 ## 变长序列
 
-变长模式使用 BNSD 容器且要求 `B=1`。`cu_seqlens` 必须从 0 开始、以 `T` 结束并严格递增。`chunk_indices` 若提供，必须严格等于由 `cu_seqlens` 和 `chunk_size=64` 推导出的 sequence-major `(seq_id, chunk_id)` 序列。
+变长模式使用 BNSD 容器且要求 `B=1`。`cu_seqlens` 必须从 0 开始、以 `T` 结束且非递减，相邻两项相等表示零长度序列。`chunk_indices` 若提供，必须严格等于由 `cu_seqlens` 和 `chunk_size=64` 推导出的 sequence-major `(seq_id, chunk_id)` 序列。
 
 ## 内核分工
 
